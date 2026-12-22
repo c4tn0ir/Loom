@@ -1,6 +1,6 @@
 import CLoomHost
 import Foundation
-import LoomCore
+@_spi(LoomChartRenderer) import LoomCore
 
 extension Painter {
     private static let series: [UInt32] = [0x3497ed, 0xf34c44, 0x4bd964, 0xfac737, 0xaf52de, 0xff9500, 0x30b0c7, 0xff2d55]
@@ -72,13 +72,14 @@ extension Painter {
 
     func chart(_ e: Element, _ c: Canvas, _ bounds: CGRect) {
         let state = ChartState.of(e), options = state.options
-        guard bounds.width > 1, bounds.height > 1 else { return }
+        guard ChartRenderPresentation.hasDrawableBounds(width: bounds.width, height: bounds.height) else { return }
         state.zoomOut = .zero
-        if !options.error.isEmpty {
+        let presentation = ChartRenderPresentation.resolve(hasError: !options.error.isEmpty) { options.loading }
+        if presentation == .error {
             let text = type.line(options.error, Face(family: Palette.system, size: 13, weight: 400), palette.ink(nil, "secondary"), width: Double(max(1, bounds.width - 32)))
             return put(text, c, centered: bounds)
         }
-        if options.loading { return skeleton(options, c, bounds) }
+        if presentation == .loading { return skeleton(options, c, bounds) }
         let plot = state.plot(bounds.size), area = plot.area
         let target = hovered === e ? plot.target(at: chartPointer) : nil
         c.clipping(area.insetBy(dx: -16, dy: -1), Radii()) { c in
