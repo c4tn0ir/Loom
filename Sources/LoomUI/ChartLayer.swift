@@ -1,6 +1,6 @@
 import AppKit
 import CoreText
-import LoomCore
+@_spi(LoomChartRenderer) import LoomCore
 
 final class ChartLayer: LoomLayer {
     private final class HeaderLayer: CALayer {
@@ -685,18 +685,20 @@ final class ChartLayer: LoomLayer {
     }
 
     private func renderNow() {
-        guard bounds.width > 1 && bounds.height > 1 else { return }
+        guard ChartRenderPresentation.hasDrawableBounds(width: bounds.width, height: bounds.height) else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        if !options.error.isEmpty {
+        let presentation = ChartRenderPresentation.resolve(hasError: !options.error.isEmpty) {
+            errorLayer?.isHidden = true
+            return options.loading
+        }
+        if presentation == .error {
             showErrorState()
             return
         }
-        errorLayer?.isHidden = true
-
-        if options.loading {
+        if presentation == .loading {
             showSkeletonState()
             return
         }
