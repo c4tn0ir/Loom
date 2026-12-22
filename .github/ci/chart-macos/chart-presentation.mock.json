@@ -1,0 +1,54 @@
+{
+  "width": 440,
+  "height": 420,
+  "scenarios": {
+    "error-only": {
+      "state": {
+        "loading": false,
+        "err": "Unavailable"
+      }
+    },
+    "error-over-loading": {
+      "state": {
+        "loading": true,
+        "err": "Unavailable"
+      }
+    },
+    "loading-after-error": {
+      "state": {
+        "loading": true,
+        "err": "Unavailable"
+      },
+      "actions": [
+        {
+          "set": {
+            "err": ""
+          }
+        }
+      ]
+    },
+    "ready": {
+      "state": {
+        "loading": false
+      }
+    },
+    "ready-after-error": {
+      "state": {
+        "loading": true,
+        "err": "Unavailable"
+      },
+      "actions": [
+        {
+          "set": {
+            "err": ""
+          }
+        },
+        {
+          "set": {
+            "loading": false
+          }
+        }
+      ]
+    }
+  }
+}
