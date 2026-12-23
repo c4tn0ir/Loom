@@ -1,0 +1,106 @@
+diff --git a/Devkit/desktop/Tests/LoomDesktopTests/FieldHistorySelectedPageTests.swift b/Devkit/desktop/Tests/LoomDesktopTests/FieldHistorySelectedPageTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Devkit/desktop/Tests/LoomDesktopTests/FieldHistorySelectedPageTests.swift
+@@ -0,0 +1,101 @@
++@testable import LoomDesktop
++import LoomCompiler
++import LoomCore
++import XCTest
++
++final class FieldHistorySelectedPageTests: XCTestCase {
++    private final class Focus {
++        var field: Field?
++    }
++
++    private let size = CGSize(width: 300, height: 200)
++
++    private func open() throws -> (Screen, Focus) {
++        let document = try LoomCompiler.compile(#"""
++        state page = 0
++        state first = "base"
++        state second = "side"
++        state parked = "other"
++        Pager(selection: $page) {
++            VStack {
++                TextField("First", text: $first).id("first")
++                TextField("Second", text: $second).id("second")
++            }
++            VStack { TextField("Other", text: $parked).id("other") }
++        }
++        """#)
++        let focus = Focus()
++        let screen = try Screen(document: document, title: "", size: size, state: [:])
++        screen.onFieldSync = { field, _ in focus.field = field }
++        screen.frame(size, scale: 1, time: 0)
++        return (screen, focus)
++    }
++
++    func testKeepsHistoryAcrossFieldsOnTheSameSelectedPage() throws {
++        let (screen, focus) = try open()
++        XCTAssertTrue(screen.focus(on: "first", selectAll: true))
++        let first = try XCTUnwrap(focus.field)
++        let firstElement = try XCTUnwrap(first.element)
++        screen.type("base!")
++        XCTAssertEqual(first.edit.text, "base!")
++        XCTAssertGreaterThan(first.edit.undoDepth, 0)
++
++        screen.key("tab", modifiers: 0)
++        let second = try XCTUnwrap(focus.field)
++        XCTAssertEqual(second.element?.style.id, "second")
++        XCTAssertEqual(second.edit.text, "side")
++        screen.key("tab", modifiers: 1)
++        let returned = try XCTUnwrap(focus.field)
++        XCTAssertTrue(returned.element === firstElement)
++        let sessions = [first.session, second.session, returned.session]
++        XCTAssertEqual(Set(sessions).count, 3)
++        XCTAssertFalse(sessions.contains(0))
++        XCTAssertNil(screen.caret(first.session, 0..<0))
++        screen.edit(0, session: first.session, range: nil, text: "late", selected: nil)
++        XCTAssertEqual(returned.edit.text, "base!")
++
++        screen.key("z", modifiers: 0)
++        XCTAssertEqual(returned.edit.text, "base", "Undo must survive an ordinary refocus on the selected page")
++        XCTAssertTrue(returned.edit.canRedo)
++        screen.key("z", modifiers: 1)
++        XCTAssertEqual(returned.edit.text, "base!")
++        screen.key("z", modifiers: 0)
++        XCTAssertEqual(returned.edit.text, "base")
++        XCTAssertTrue(returned.edit.canRedo)
++        XCTAssertTrue(screen.focus(on: "second"))
++        XCTAssertEqual(focus.field?.edit.text, "side")
++        XCTAssertTrue(screen.focus(on: "first"))
++        let redoOnly = try XCTUnwrap(focus.field)
++        XCTAssertTrue(redoOnly.element === firstElement)
++        XCTAssertTrue(redoOnly.edit.canRedo, "Redo-only history must also survive blur while the page stays selected")
++        screen.key("z", modifiers: 1)
++        XCTAssertEqual(redoOnly.edit.text, "base!")
++    }
++
++    func testDropsBlurredHistoryWhenItsPagerPageBecomesUnselected() throws {
++        let (screen, focus) = try open()
++        XCTAssertTrue(screen.focus(on: "first", selectAll: true))
++        let first = try XCTUnwrap(focus.field)
++        let firstElement = try XCTUnwrap(first.element)
++        screen.type("base!")
++        screen.key("z", modifiers: 0)
++        XCTAssertEqual(first.edit.text, "base")
++        XCTAssertTrue(first.edit.canRedo)
++        XCTAssertTrue(screen.focus(on: "second"))
++        screen.change(0) { $0.set("page", .int(1)) }
++        screen.frame(size, scale: 1, time: 1)
++        XCTAssertFalse(screen.focus(on: "first"))
++        XCTAssertTrue(screen.focus(on: "other"))
++        screen.change(0) { $0.set("page", .int(0)) }
++        screen.frame(size, scale: 1, time: 2)
++        XCTAssertTrue(screen.focus(on: "first"))
++        let returned = try XCTUnwrap(focus.field)
++        XCTAssertTrue(returned.element === firstElement, "The test must exercise parked content, not a new identity")
++        XCTAssertEqual(returned.edit.text, "base")
++        XCTAssertEqual(returned.edit.undoDepth, 0)
++        XCTAssertFalse(returned.edit.canRedo)
++        screen.key("z", modifiers: 0)
++        screen.key("z", modifiers: 1)
++        XCTAssertEqual(returned.edit.text, "base")
++    }
++}

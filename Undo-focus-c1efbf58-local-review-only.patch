@@ -1,0 +1,573 @@
+diff --git a/Devkit/desktop/Sources/LoomDesktop/Field.swift b/Devkit/desktop/Sources/LoomDesktop/Field.swift
+index 574d49b08bf335b7ed56144631231fb20d4a1c74..518d867fb1d2746f53aac67c7d01e6b3b10dfc40 100644
+--- a/Devkit/desktop/Sources/LoomDesktop/Field.swift
++++ b/Devkit/desktop/Sources/LoomDesktop/Field.swift
+@@ -1,5 +1,5 @@
+ import Foundation
+-import LoomCore
++@_spi(LoomDesktop) import LoomCore
+ 
+ final class FieldTexts {
+     private var kept: [String: String] = [:]
+@@ -99,6 +99,15 @@ final class Field {
+         return changed
+     }
+ 
++    func restoreHistory(_ history: LoomTextEdit.FocusHistory, text: String) {
++        var next = edit
++        next.reset(text)
++        next.place(next.length)
++        guard next.restoreFocusHistory(history) else { return }
++        synced = text
++        edit = next
++    }
++
+     func unsaved() -> String? {
+         let text = element?.kind == .searchField ? LoomSearchFieldText.query(edit.text) : edit.text
+         guard !matchesSyncedText(text) else { return nil }
+diff --git a/Devkit/desktop/Sources/LoomDesktop/Screen.swift b/Devkit/desktop/Sources/LoomDesktop/Screen.swift
+index 7171f3568c5f38c4254e64efe3345c769f37d401..575ab33389c072d211c0ec4c5d9a7b183099cd6e 100644
+--- a/Devkit/desktop/Sources/LoomDesktop/Screen.swift
++++ b/Devkit/desktop/Sources/LoomDesktop/Screen.swift
+@@ -1,7 +1,7 @@
+ import CLoomHost
+ import Foundation
+ import LoomCompiler
+-import LoomCore
++@_spi(LoomDesktop) import LoomCore
+ #if os(Linux) || os(Windows)
+ import LoomAudio
+ #endif
+@@ -66,6 +66,21 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
+     private var longPress: (() -> Void)?
+     let tooltips: Tooltips
+     private static var sessions: UInt32 = 0
++    private struct BlurredHistory {
++        weak var element: Element?
++        let slot: Int
++        let limit: Int
++        let multiline: Bool
++        let history: LoomTextEdit.FocusHistory
++    }
++    private var blurredHistories: [BlurredHistory] = []
++    private lazy var privateHistorySlots: Set<Int> = document.nodes.reduce(into: document.secretSlots) { slots, node in
++        guard node.kind == .codeField || node.kind == .tokenField || node.prop(.secretField) != nil ||
++              node.prop(.secure) != nil || node.prop(.contentType) != nil else { return }
++        for prop in node.props {
++            if case let .binding(slot) = prop.value { slots.insert(Int(slot)) }
++        }
++    }
+     var scrollRouter = ScrollRouter()
+     var glideOwner: GlideOwner?
+     var pageSwipes: [ObjectIdentifier: PageSwipe] = [:]
+@@ -200,6 +215,9 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
+         made.engine.rightToLeft = rightToLeft
+         made.runtime.actionTimerClock = { kind, seconds, fire in clock.timer(kind, seconds, fire) }
+         made.runtime.delegate = self
++        made.runtime.fieldHistorySlotChanged = { [weak self] slot in
++            self?.blurredHistories.removeAll { $0.slot == slot }
++        }
+         painter.swipes.perform = { [weak runtime = made.runtime] in runtime?.perform(action: $0, on: $1, arguments: $2) }
+         painter.swipes.reducesMotion = { [weak self] in self?.reducesMotion ?? false }
+         made.runtime.activateSources()
+@@ -289,6 +307,7 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
+             let e = selection.element
+             if e?.parent == nil && e !== root || e?.style.selectable != true || e.map({ type.placed($0).text }) != selection.text { painter.selection = nil }
+         }
++        pruneBlurredHistories()
+         if let field = painter.field {
+             if field.element.map(Field.opens) == false || !fieldIsVisible(field.element) {
+                 focus(nil)
+@@ -1731,6 +1750,49 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
+         return sessions
+     }
+ 
++    private func historySlot(_ element: Element) -> Int? {
++        guard parent == nil, element.kind == .textField || element.kind == .searchField,
++              !Field.secret(element), !KeyEntry.holds(element), !element.style.disabled,
++              element.style.onFocus == nil, element.style.allow.isEmpty,
++              let slot = element.style.binding, runtime.slots.indices.contains(Int(slot)),
++              !privateHistorySlots.contains(Int(slot)), fieldIsVisible(element) else { return nil }
++        let node = Int(element.node)
++        guard document.nodes.indices.contains(node), document.nodes[node].kind == element.kind,
++              document.nodes[node].prop(.allow) == nil else { return nil }
++        var current: Element? = element
++        while let ancestor = current {
++            if ancestor.isLazy || ancestor.kind == .forEach { return nil }
++            current = ancestor.parent
++        }
++        return Int(slot)
++    }
++
++    private func pruneBlurredHistories() {
++        guard !blurredHistories.isEmpty else { return }
++        blurredHistories = blurredHistories.filter {
++            guard let element = $0.element, historySlot(element) == $0.slot else { return false }
++            return Field.limit(element) == $0.limit && Field.multiline(element) == $0.multiline
++        }
++    }
++
++    private func rememberHistory(of field: Field) {
++        guard let element = field.element, let slot = historySlot(element),
++              case let .string(value) = runtime.slots[slot], value.utf16.elementsEqual(field.edit.text.utf16),
++              let history = field.edit.focusHistory(upToUTF8Bytes: 64 * 1024) else { return }
++        blurredHistories.removeAll { $0.element === element }
++        if blurredHistories.count == 2 { blurredHistories.removeFirst() }
++        blurredHistories.append(BlurredHistory(element: element, slot: slot, limit: field.edit.limit,
++                                               multiline: field.edit.multiline, history: history))
++    }
++
++    private func restoreHistory(to field: Field) {
++        guard let element = field.element, let slot = historySlot(element),
++              let index = blurredHistories.firstIndex(where: { $0.element === element && $0.slot == slot }) else { return }
++        let cached = blurredHistories.remove(at: index)
++        guard case let .string(value) = runtime.slots[slot] else { return }
++        field.restoreHistory(cached.history, text: value)
++    }
++
+     private func focus(_ e: Element?, notify: Bool = true) {
+         if painter.timeEntry != nil {
+             painter.timeEntry = nil
+@@ -1739,6 +1801,7 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
+             loom_host_redraw()
+         }
+         guard e == nil ? painter.field != nil : painter.field?.element !== e else { return }
++        pruneBlurredHistories()
+         composed = nil
+         painter.menu = nil
+         if let old = painter.field {
+@@ -1748,8 +1811,13 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
+             if let element = old.element, let action = element.style.onFocus {
+                 runtime.perform(action: action, on: element, arguments: [.bool(false), .bool(false), .bool(true)])
+             }
++            if painter.field === old { rememberHistory(of: old) }
++        }
++        painter.field = e.map {
++            let field = Field($0, texts: painter.texts, session: Self.nextSession(), since: clock.now)
++            restoreHistory(to: field)
++            return field
+         }
+-        painter.field = e.map { Field($0, texts: painter.texts, session: Self.nextSession(), since: clock.now) }
+         if let e { nameFocusedField(e) }
+         if let e, KeyEntry.holds(e) { report(e, KeyEntry.focus(true), directInput: false) }
+         if let e, let action = e.style.onFocus { runtime.perform(action: action, on: e, arguments: [.bool(true), .bool(true), .bool(true)]) }
+diff --git a/Devkit/desktop/Tests/LoomDesktopTests/FieldHistoryIsolationTests.swift b/Devkit/desktop/Tests/LoomDesktopTests/FieldHistoryIsolationTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..9efab14be3b9e61aa118827fcd193df93b31556a
+--- /dev/null
++++ b/Devkit/desktop/Tests/LoomDesktopTests/FieldHistoryIsolationTests.swift
+@@ -0,0 +1,198 @@
++@testable import LoomDesktop
++import LoomCompiler
++import XCTest
++
++final class FieldHistoryIsolationTests: XCTestCase {
++    private final class Fixture {
++        let screen: Screen
++        private(set) var field: Field?
++
++        init() throws {
++            let source = """
++            state a = "base"
++            state b = "base"
++            VStack {
++                TextField("A", text: $a).id("a")
++                TextField("B", text: $b).id("b")
++            }
++            """
++            let size = CGSize(width: 300, height: 200)
++            screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
++            screen.frame(size, scale: 1, time: 0)
++            screen.onFieldSync = { [weak self] field, _ in self?.field = field }
++        }
++
++        func editThenUndo(_ text: String, file: StaticString = #filePath, line: UInt = #line) {
++            screen.type(text)
++            XCTAssertEqual(field?.edit.text, text, file: file, line: line)
++            XCTAssertEqual(field?.edit.undoDepth, 1, file: file, line: line)
++            screen.key("z", modifiers: 16)
++            XCTAssertEqual(field?.edit.text, "base", file: file, line: line)
++            XCTAssertEqual(field?.edit.canRedo, true, file: file, line: line)
++        }
++
++        func redoThenUndo(_ text: String, file: StaticString = #filePath, line: UInt = #line) {
++            XCTAssertEqual(field?.edit.text, "base", file: file, line: line)
++            XCTAssertEqual(field?.edit.canRedo, true, file: file, line: line)
++            screen.key("z", modifiers: 17)
++            XCTAssertEqual(field?.edit.text, text, file: file, line: line)
++            screen.key("z", modifiers: 16)
++            XCTAssertEqual(field?.edit.text, "base", file: file, line: line)
++        }
++    }
++
++    func testFieldsWithEqualTextKeepIndependentRedoAndUndo() throws {
++        let fixture = try Fixture()
++        XCTAssertTrue(fixture.screen.focus(on: "a", selectAll: true))
++        fixture.editThenUndo("edited A")
++        XCTAssertTrue(fixture.screen.focus(on: "b", selectAll: true))
++        XCTAssertEqual(fixture.field?.edit.text, "base")
++        XCTAssertEqual(fixture.field?.edit.canRedo, false)
++        fixture.editThenUndo("edited B")
++
++        XCTAssertTrue(fixture.screen.focus(on: "a"))
++        fixture.redoThenUndo("edited A")
++        XCTAssertTrue(fixture.screen.focus(on: "b"))
++        fixture.redoThenUndo("edited B")
++    }
++
++    func testTwoLiveScreensWithSameFieldIDAndTextKeepIndependentHistory() throws {
++        let first = try Fixture(), second = try Fixture()
++        XCTAssertTrue(first.screen.focus(on: "a", selectAll: true))
++        first.editThenUndo("first screen")
++        XCTAssertTrue(first.screen.focus(on: "b"))
++
++        XCTAssertTrue(second.screen.focus(on: "a", selectAll: true))
++        XCTAssertEqual(second.field?.edit.text, "base")
++        XCTAssertEqual(second.field?.edit.canRedo, false)
++        fixtureWithSecondEdit(second)
++
++        XCTAssertTrue(first.screen.focus(on: "a"))
++        first.redoThenUndo("first screen")
++        XCTAssertTrue(second.screen.focus(on: "a"))
++        second.redoThenUndo("second screen")
++    }
++
++    func testInputFilterStillRejectsInvalidEditsAfterRefocus() throws {
++        let source = """
++        state amount = "12"
++        state other = ""
++        VStack {
++            TextField("Amount", text: $amount).allow("[0-9]").id("amount")
++            TextField("Other", text: $other).id("other")
++        }
++        """
++        let size = CGSize(width: 300, height: 200)
++        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        var field: Field?
++        screen.onFieldSync = { current, _ in field = current }
++        XCTAssertTrue(screen.focus(on: "amount"))
++        screen.type("3")
++        XCTAssertEqual(field?.edit.text, "123")
++        XCTAssertEqual(field?.edit.undoDepth, 1)
++        XCTAssertTrue(screen.focus(on: "other"))
++        XCTAssertTrue(screen.focus(on: "amount"))
++        XCTAssertEqual(field?.edit.undoDepth, 0)
++        screen.key("z", modifiers: 16)
++        screen.type("abc")
++        XCTAssertEqual(field?.edit.text, "123")
++        screen.type("4")
++        XCTAssertEqual(field?.edit.text, "1234")
++    }
++
++    func testDynamicAllowExcludesOnlyTheAnnotatedInputFromBlurredHistory() throws {
++        let source = """
++        state amount = "12"
++        state other = ""
++        state pattern = ""
++        VStack {
++            TextField("Amount", text: $amount).allow(pattern).id("amount")
++            TextField("Alias", text: $amount).id("alias")
++            TextField("Other", text: $other).id("other")
++        }
++        """
++        let size = CGSize(width: 300, height: 200)
++        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        var field: Field?
++        screen.onFieldSync = { current, _ in field = current }
++        XCTAssertTrue(screen.focus(on: "amount", selectAll: true))
++        XCTAssertEqual(field?.edit.allow, "")
++        screen.type("abc")
++        XCTAssertEqual(field?.edit.text, "abc")
++        screen.key("z", modifiers: 16)
++        XCTAssertEqual(field?.edit.text, "12")
++        XCTAssertEqual(field?.edit.canRedo, true)
++        XCTAssertTrue(screen.focus(on: "other"))
++        XCTAssertTrue(screen.focus(on: "amount"))
++        XCTAssertEqual(field?.edit.canRedo, false)
++
++        // Tighten the filter without changing focus or the bound text.
++        let session = try XCTUnwrap(field).session
++        screen.change(0) { $0.set("pattern", .string("[0-9]")) }
++        screen.frame(size, scale: 1, time: 1)
++        XCTAssertEqual(field?.session, session)
++        XCTAssertEqual(field?.edit.allow, "[0-9]")
++        screen.key("z", modifiers: 17)
++        screen.type("x")
++        XCTAssertEqual(field?.edit.text, "12")
++
++        // The unfiltered alias can still keep undo/redo for its own editor.
++        XCTAssertTrue(screen.focus(on: "alias", selectAll: true))
++        screen.type("45")
++        screen.key("z", modifiers: 16)
++        XCTAssertEqual(field?.edit.text, "12")
++        XCTAssertTrue(screen.focus(on: "other"))
++        XCTAssertTrue(screen.focus(on: "alias"))
++        XCTAssertEqual(field?.edit.canRedo, true)
++        screen.key("z", modifiers: 17)
++        XCTAssertEqual(field?.edit.text, "45")
++    }
++
++    func testContentTypeAnnotationsDisableHistoryForTheWholeSlot() throws {
++        for kind in ["password", "newPassword", "oneTimeCode"] {
++            try expectNoBlurredHistory(contentType: "\"\(kind)\"")
++        }
++    }
++
++    func testDynamicContentTypeReservesTheSlotBeforeItBecomesSensitive() throws {
++        try expectNoBlurredHistory(contentType: "kind")
++    }
++
++    private func expectNoBlurredHistory(contentType: String, file: StaticString = #filePath, line: UInt = #line) throws {
++        let source = """
++        state code = "sample"
++        state other = ""
++        state kind = "username"
++        VStack {
++            TextField("Annotated", text: $code).contentType(\(contentType)).id("annotated")
++            TextField("Alias", text: $code).id("alias")
++            TextField("Other", text: $other).id("other")
++        }
++        """
++        let size = CGSize(width: 300, height: 200)
++        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        var field: Field?
++        screen.onFieldSync = { current, _ in field = current }
++        for (index, id) in ["annotated", "alias"].enumerated() {
++            XCTAssertTrue(screen.focus(on: id, selectAll: true), file: file, line: line)
++            screen.type("sample-\(index)")
++            XCTAssertEqual(field?.edit.undoDepth, 1, file: file, line: line)
++            screen.key("z", modifiers: 16)
++            XCTAssertEqual(field?.edit.text, "sample", file: file, line: line)
++            XCTAssertEqual(field?.edit.canRedo, true, file: file, line: line)
++            XCTAssertTrue(screen.focus(on: "other"), file: file, line: line)
++            XCTAssertTrue(screen.focus(on: id), file: file, line: line)
++            XCTAssertEqual(field?.edit.canRedo, false, file: file, line: line)
++            screen.key("z", modifiers: 17)
++            XCTAssertEqual(field?.edit.text, "sample", file: file, line: line)
++        }
++    }
++
++    private func fixtureWithSecondEdit(_ fixture: Fixture) {
++        fixture.editThenUndo("second screen")
++        XCTAssertTrue(fixture.screen.focus(on: "b"))
++    }
++}
+diff --git a/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift b/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
+index 74e49cb30dacb959f09d3ded0416959245247ba4..de9c5961c91f684fb52b551e00e7ef36a5650c76 100644
+--- a/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
++++ b/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
+@@ -439,4 +439,140 @@ final class FieldTests: XCTestCase {
+             XCTAssertEqual(layout.edge(text.utf16.count, end: false).offset, lastStart)
+         }
+     }
++
++    func testBoundFieldUndoAfterRefocusKeepsANewInputSession() throws {
++        let source = """
++        state a = "😀teh!"
++        state b = ""
++        VStack {
++            TextField("A", text: $a).id("a")
++            TextField("B", text: $b).id("b")
++        }
++        """
++        let size = CGSize(width: 300, height: 200)
++        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        var field: Field?
++        screen.onFieldSync = { current, _ in field = current }
++        XCTAssertTrue(screen.focus(on: "a"))
++        let old = try XCTUnwrap(field).session
++        XCTAssertTrue(screen.imeSetSelection(start: 5, end: 2, session: UInt64(old)))
++        screen.edit(0, session: old, range: nil, text: "the", selected: nil)
++        XCTAssertEqual(field?.edit.text, "😀the!")
++        screen.key("tab", modifiers: 0)
++        let other = try XCTUnwrap(field).session
++        XCTAssertNotEqual(other, old)
++        screen.type("side")
++        screen.key("tab", modifiers: 1)
++        let resumed = try XCTUnwrap(field).session
++        XCTAssertNotEqual(resumed, old)
++        XCTAssertNotEqual(resumed, other)
++        XCTAssertEqual(field?.edit.selection, 0..<6)
++        screen.edit(0, session: old, range: nil, text: "late", selected: nil)
++        XCTAssertNil(screen.caret(old, 0..<0))
++        XCTAssertEqual(field?.edit.text, "😀the!")
++        screen.key("z", modifiers: 16)
++        XCTAssertEqual(field.map { Array($0.edit.text.utf16) }, Array("😀teh!".utf16))
++        XCTAssertEqual(field?.edit.anchor, 5)
++        XCTAssertEqual(field?.edit.caret, 2)
++        screen.key("z", modifiers: 17)
++        XCTAssertEqual(field?.edit.text, "😀the!")
++        screen.key("tab", modifiers: 0)
++        XCTAssertEqual(field?.edit.text, "side")
++    }
++
++    func testReplacingTheBindingWhileBlurredDiscardsUndoEvenIfTheTextReturns() throws {
++        let source = """
++        state a = "base"
++        state b = ""
++        VStack {
++            TextField("A", text: $a).id("a")
++            TextField("B", text: $b).id("b")
++        }
++        """
++        let size = CGSize(width: 300, height: 200)
++        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        var field: Field?
++        screen.onFieldSync = { current, _ in field = current }
++        XCTAssertTrue(screen.focus(on: "a"))
++        screen.type("!")
++        XCTAssertEqual(field?.edit.undoDepth, 1)
++        screen.key("tab", modifiers: 0)
++        screen.change(0) {
++            $0.set("a", .string("replacement"))
++            $0.set("a", .string("base!"))
++        }
++        screen.frame(size, scale: 1, time: 1)
++        screen.key("tab", modifiers: 1)
++        XCTAssertEqual(field?.edit.undoDepth, 0)
++        screen.key("z", modifiers: 16)
++        XCTAssertEqual(field?.edit.text, "base!")
++    }
++
++    func testRedoAfterRefocusRestoresTheBranchThatExistedBeforeBlur() throws {
++        let source = """
++        state a = "base"
++        state b = ""
++        VStack {
++            TextField("A", text: $a).id("a")
++            TextField("B", text: $b).id("b")
++        }
++        """
++        let size = CGSize(width: 300, height: 200)
++        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        var field: Field?
++        screen.onFieldSync = { current, _ in field = current }
++        XCTAssertTrue(screen.focus(on: "a"))
++        screen.type("!")
++        screen.key("z", modifiers: 16)
++        XCTAssertEqual(field?.edit.text, "base")
++        XCTAssertEqual(field?.edit.canRedo, true)
++        screen.key("tab", modifiers: 0)
++        screen.key("tab", modifiers: 1)
++        XCTAssertEqual(field?.edit.selection, 0..<4)
++        screen.key("z", modifiers: 17)
++        XCTAssertEqual(field?.edit.text, "base!")
++        XCTAssertEqual(field?.edit.selection, 5..<5)
++    }
++
++    func testHiddenBoundFieldAndRevealedPasswordDoNotKeepBlurredHistory() throws {
++        let source = """
++        state a = "base"
++        state b = ""
++        state pass = "fake"
++        state hidden = false
++        state conceal = false
++        VStack {
++            TextField("A", text: $a).id("a").hidden(hidden)
++            TextField("B", text: $b).id("b")
++            TextField("Password", text: $pass).id("pass").secure(conceal)
++        }
++        """
++        let size = CGSize(width: 300, height: 200)
++        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        var field: Field?
++        screen.onFieldSync = { current, _ in field = current }
++        XCTAssertTrue(screen.focus(on: "a"))
++        screen.type("!")
++        screen.key("tab", modifiers: 0)
++        screen.change(0) { $0.set("hidden", .bool(true)) }
++        screen.frame(size, scale: 1, time: 1)
++        screen.change(0) { $0.set("hidden", .bool(false)) }
++        screen.frame(size, scale: 1, time: 2)
++        screen.key("tab", modifiers: 1)
++        XCTAssertEqual(field?.edit.undoDepth, 0)
++        screen.key("z", modifiers: 16)
++        XCTAssertEqual(field?.edit.text, "base!")
++        XCTAssertTrue(screen.focus(on: "pass"))
++        screen.type("!")
++        XCTAssertEqual(field?.edit.undoDepth, 1)
++        XCTAssertTrue(screen.focus(on: "b"))
++        XCTAssertTrue(screen.focus(on: "pass"))
++        XCTAssertEqual(field?.edit.undoDepth, 0)
++        screen.key("z", modifiers: 16)
++        XCTAssertEqual(field?.edit.text, "fake!")
++    }
+ }
+diff --git a/Sources/LoomCore/LoomTextEdit.swift b/Sources/LoomCore/LoomTextEdit.swift
+index 6cebf18529c7e0f309f0817fb930b8cf0c9e4db1..69782ab0f8d8f7d353fb114bd902ff5db3cfd213 100644
+--- a/Sources/LoomCore/LoomTextEdit.swift
++++ b/Sources/LoomCore/LoomTextEdit.swift
+@@ -1,10 +1,46 @@
+ public struct LoomTextEdit: Equatable, Sendable {
+-    private struct Snapshot: Equatable {
++    fileprivate struct Snapshot: Equatable {
+         let text: String
+         let anchor: Int
+         let caret: Int
+     }
+ 
++    @_spi(LoomDesktop) public struct FocusHistory: Sendable {
++        fileprivate let text: String
++        fileprivate let limit: Int
++        fileprivate let multiline: Bool
++        fileprivate let undo: [Snapshot]
++        fileprivate let redo: [Snapshot]
++    }
++
++    @_spi(LoomDesktop) public func focusHistory(upToUTF8Bytes budget: Int) -> FocusHistory? {
++        guard allow.isEmpty, marked == nil, origin == nil, groupStart == nil,
++              !undo.isEmpty || !future.isEmpty else { return nil }
++        var remaining = budget
++        func charge(_ value: String) -> Bool {
++            let bytes = value.utf8.count
++            guard bytes <= remaining,
++                  limit == 0 || value.count <= limit,
++                  multiline || !value.contains(where: \.isNewline) else { return false }
++            remaining -= bytes
++            return true
++        }
++        guard charge(text), undo.allSatisfy({ charge($0.text) }),
++              future.allSatisfy({ charge($0.text) }) else { return nil }
++        return FocusHistory(text: text, limit: limit, multiline: multiline, undo: undo, redo: future)
++    }
++
++    @discardableResult
++    @_spi(LoomDesktop) public mutating func restoreFocusHistory(_ history: FocusHistory) -> Bool {
++        guard allow.isEmpty, marked == nil, origin == nil, groupStart == nil,
++              undo.isEmpty, future.isEmpty,
++              limit == history.limit, multiline == history.multiline,
++              text.utf16.elementsEqual(history.text.utf16) else { return false }
++        undo = history.undo
++        future = history.redo
++        return true
++    }
++
+     public static let undoLimit = 200
+ 
+     public private(set) var text: String
+diff --git a/Sources/LoomCore/Runtime.swift b/Sources/LoomCore/Runtime.swift
+index 8932723367732dda12ae6ecee2172e5b61368aa4..5d3f24b0ea3e65e268617e4f4f9d18f8ba0fdb15 100644
+--- a/Sources/LoomCore/Runtime.swift
++++ b/Sources/LoomCore/Runtime.swift
+@@ -1521,12 +1521,14 @@ public final class LoomRuntime {
+ 
+     private var changedSlots = SlotSet()
+     private var activeSlotChanges = SlotSet()
++    @_spi(LoomDesktop) public var fieldHistorySlotChanged: ((Int) -> Void)?
+ 
+     private func noteChangedSlot(_ slot: Int) {
+         var set = SlotSet()
+         swap(&set, &changedSlots)
+         set.insert(slot)
+         swap(&set, &changedSlots)
++        fieldHistorySlotChanged?(slot)
+     }
+     private var changedFields: [Int: [String]] = [:]
+     private var flushFields: [[String]?] = []
